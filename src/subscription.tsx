@@ -1,35 +1,21 @@
 import { Action, ActionPanel, Form, Icon, Toast, showToast } from "@raycast/api";
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "./api";
-import {
-  getSubscriptionProviders,
-  MIHOMO_CONFIG_PATH,
-  saveSubscriptionUrl,
-  type SubscriptionProvider,
-} from "./subscription-config";
+import { getSubscriptionConfigUrl, MIHOMO_CONFIG_PATH, saveSubscriptionConfigUrl } from "./subscription-config";
 
 export default function Subscription() {
-  const [provider, setProvider] = useState<SubscriptionProvider>();
   const [url, setUrl] = useState("");
   const [loaded, setLoaded] = useState(false);
-  const [loadError, setLoadError] = useState<string>();
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
 
   useEffect(() => {
     let active = true;
-    getSubscriptionProviders()
-      .then((providers) => {
-        if (!active) return;
-        const first = providers[0];
-        if (first) {
-          setProvider(first);
-          setUrl(first.url);
-        }
+    getSubscriptionConfigUrl()
+      .then((saved) => {
+        if (active) setUrl(saved);
       })
-      .catch((e) => {
-        if (active) setLoadError(errorMessage(e));
-      })
+      .catch(() => {})
       .finally(() => {
         if (active) setLoaded(true);
       });
@@ -39,23 +25,22 @@ export default function Subscription() {
   }, []);
 
   const save = async () => {
-    if (!provider || savingRef.current) return;
+    if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     try {
       const savedUrl = url.trim();
-      await saveSubscriptionUrl(provider.name, savedUrl);
+      await saveSubscriptionConfigUrl(savedUrl);
       setUrl(savedUrl);
-      setProvider({ ...provider, url: savedUrl });
       await showToast({
         style: Toast.Style.Success,
-        title: "Subscription URL saved",
-        message: `${provider.name} refreshed`,
+        title: "Config saved",
+        message: "Downloaded config.yaml and reloaded Mihomo",
       });
     } catch (e) {
       await showToast({
         style: Toast.Style.Failure,
-        title: "Failed to update subscription",
+        title: "Failed to update config",
         message: errorMessage(e),
       });
     } finally {
@@ -68,42 +53,27 @@ export default function Subscription() {
     return <Form isLoading />;
   }
 
-  if (loadError) {
-    return (
-      <Form>
-        <Form.Description title="Subscription" text={`Failed to load config: ${loadError}`} />
-      </Form>
-    );
-  }
-
-  if (!provider) {
-    return (
-      <Form>
-        <Form.Description
-          title="Subscription"
-          text={`No proxy-providers with a URL found in ${MIHOMO_CONFIG_PATH}`}
-        />
-      </Form>
-    );
-  }
-
   return (
     <Form
       isLoading={saving}
       actions={
         <ActionPanel>
-          <Action.SubmitForm title="Save Subscription URL" icon={Icon.Checkmark} onSubmit={save} />
+          <Action.SubmitForm
+            title="Save"
+            icon={Icon.Checkmark}
+            shortcut={{ modifiers: ["cmd"], key: "return" }}
+            onSubmit={save}
+          />
         </ActionPanel>
       }
     >
-      <Form.Description title="Provider" text={provider.name} />
+      <Form.Description title="Config file" text={MIHOMO_CONFIG_PATH} />
       <Form.TextField
         id="url"
-        title="Subscription URL"
-        placeholder="https://example.com/subscription"
+        title="Config URL"
         value={url}
         onChange={setUrl}
-        info="Saved to Mihomo config.yaml, then the config is reloaded and the provider refreshed (may take up to 20s)"
+        info="Downloads the full config.yaml from this URL, saves it to the local config path, then reloads Mihomo (Cmd+Enter)"
       />
     </Form>
   );

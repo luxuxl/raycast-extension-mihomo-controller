@@ -22,7 +22,7 @@ secret: "your-secret"   # optional
 - **Proxy Groups** — list groups, drill in to switch the active node
 - **Connections** — live total up/down speed and cumulative totals at the top, followed by active connections (close one or all)
 - **Rules** — browse routing rules with type, payload, target proxy and hit counts; searchable and copyable
-- **Subscription** — view and update the subscription URL in `~/.config/mihomo/config.yaml`; saving reloads mihomo and refreshes the provider
+- **Subscription** — enter the remote config URL (e.g. Sub-Store `/api/file/...`); press Save (⌘↵) to download the full `config.yaml` (cache-busted), write it to `~/.config/mihomo/config.yaml`, and reload Mihomo
 - **Switch Mode** — change between Rule / Global / Direct; Rule and Global turn on the system proxy automatically
 - **Settings** — configure API host, API secret and the system proxy auto-sync switch in-app (stored locally, takes precedence over extension preferences)
 

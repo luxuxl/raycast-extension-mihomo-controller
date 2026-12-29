@@ -52,7 +52,7 @@
     {
       "name": "subscription",
       "title": "Subscription",
-      "description": "View and update the Mihomo subscription URL.",
+      "description": "Force-download remote config.yaml and reload Mihomo.",
       "mode": "view"
     },
     {

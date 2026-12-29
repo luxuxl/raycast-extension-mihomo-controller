@@ -1,22 +1,17 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { LocalStorage } from "@raycast/api";
 import { parseDocument } from "yaml";
 import { api, LONG_REQUEST_TIMEOUT_MS } from "./api";
 
 export const MIHOMO_CONFIG_PATH =
   process.env.MIHOMO_CONFIG_PATH || path.join(os.homedir(), ".config", "mihomo", "config.yaml");
 
-export interface SubscriptionProvider {
-  name: string;
-  url: string;
-  type?: string;
-  interval?: number;
-  path?: string;
-}
+const CONFIG_URL_KEY = "subscriptionConfigUrl";
+const REFRESH_QUERY_PARAM = "_mihomo_refresh";
 
 interface MihomoConfig {
-  "proxy-providers"?: Record<string, Partial<SubscriptionProvider>>;
   mode?: string;
 }
 
@@ -28,22 +23,16 @@ function parseConfig(text: string) {
   return doc;
 }
 
-export async function getSubscriptionProviders(): Promise<SubscriptionProvider[]> {
-  const text = await readFile(MIHOMO_CONFIG_PATH, "utf8");
-  const data = parseConfig(text).toJS() as MihomoConfig;
-  const providers = data["proxy-providers"] ?? {};
-  return Object.entries(providers)
-    .filter(([, p]) => p && typeof p.url === "string")
-    .map(([name, p]) => ({
-      name,
-      url: p.url as string,
-      type: p.type,
-      interval: p.interval,
-      path: p.path,
-    }));
+export async function getSubscriptionConfigUrl(): Promise<string> {
+  const stored = await LocalStorage.getItem<string>(CONFIG_URL_KEY);
+  return typeof stored === "string" ? stored.trim() : "";
 }
 
-export async function saveSubscriptionUrl(name: string, rawUrl: string): Promise<void> {
+async function setSubscriptionConfigUrl(url: string): Promise<void> {
+  await LocalStorage.setItem(CONFIG_URL_KEY, url);
+}
+
+function validateHttpUrl(rawUrl: string): string {
   const url = rawUrl.trim();
   if (!url) throw new Error("Subscription URL is required");
   let parsed: URL;
@@ -55,22 +44,78 @@ export async function saveSubscriptionUrl(name: string, rawUrl: string): Promise
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error("Subscription URL must start with http:// or https://");
   }
+  return url;
+}
 
-  const before = await readFile(MIHOMO_CONFIG_PATH, "utf8");
-  const doc = parseConfig(before);
-  const data = doc.toJS() as MihomoConfig;
-  if (typeof data["proxy-providers"]?.[name]?.url !== "string") {
-    throw new Error(`Subscription provider "${name}" not found in config`);
-  }
-  doc.setIn(["proxy-providers", name, "url"], url);
-  await writeFile(MIHOMO_CONFIG_PATH, doc.toString({ lineWidth: 0 }), "utf8");
+async function fetchConfigContent(url: string): Promise<string> {
+  const target = new URL(url);
+  target.searchParams.set(REFRESH_QUERY_PARAM, String(Date.now()));
 
-  let previousMode: string | undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), LONG_REQUEST_TIMEOUT_MS);
   try {
-    previousMode = (await api<MihomoConfig>("/configs")).mode;
-  } catch {
-    // mode restoration is best-effort
+    const res = await fetch(target.toString(), {
+      headers: {
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        Pragma: "no-cache",
+        Accept: "*/*",
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Failed to fetch config (HTTP ${res.status})`);
+    const body = await res.text();
+    const doc = parseDocument(body);
+    if (doc.errors.length > 0) {
+      throw new Error(`Fetched config is not valid YAML: ${doc.errors[0].message}`);
+    }
+    const data = doc.toJS();
+    if (typeof data !== "object" || data === null || Array.isArray(data)) {
+      throw new Error("Fetched config is not a valid Mihomo YAML object");
+    }
+    return body.endsWith("\n") ? body : `${body}\n`;
+  } catch (e) {
+    if (e instanceof Error && e.name === "AbortError") {
+      throw new Error(`Config fetch timed out after ${LONG_REQUEST_TIMEOUT_MS} ms`);
+    }
+    if (e instanceof Error && (e.message.startsWith("Failed to fetch") || e.message.startsWith("Fetched config"))) {
+      throw e;
+    }
+    throw new Error(`Cannot fetch subscription URL: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function writeFileAtomically(targetPath: string, content: string): Promise<void> {
+  await mkdir(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    await rename(tmpPath, targetPath);
+  } catch (e) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
+export async function saveSubscriptionConfigUrl(rawUrl: string): Promise<void> {
+  const url = validateHttpUrl(rawUrl);
+
+  const [previousConfig, runningConfig] = await Promise.all([
+    readFile(MIHOMO_CONFIG_PATH, "utf8").catch(() => undefined),
+    api<MihomoConfig>("/configs").catch(() => undefined),
+  ]);
+  let previousMode = runningConfig?.mode;
+  if (!previousMode && previousConfig) {
+    try {
+      previousMode = (parseConfig(previousConfig).toJS() as MihomoConfig).mode;
+    } catch {
+      // mode restoration is best-effort
+    }
+  }
+
+  const freshContent = await fetchConfigContent(url);
+  await writeFileAtomically(MIHOMO_CONFIG_PATH, freshContent);
 
   try {
     await api(
@@ -78,12 +123,16 @@ export async function saveSubscriptionUrl(name: string, rawUrl: string): Promise
       { method: "PUT", body: JSON.stringify({ path: MIHOMO_CONFIG_PATH }) },
       LONG_REQUEST_TIMEOUT_MS,
     );
-    await api(`/providers/proxies/${encodeURIComponent(name)}`, { method: "PUT" }, LONG_REQUEST_TIMEOUT_MS);
     if (previousMode) {
-      await api("/configs", { method: "PATCH", body: JSON.stringify({ mode: previousMode }) });
+      await api("/configs", { method: "PATCH", body: JSON.stringify({ mode: previousMode }) }).catch(() => {});
     }
+    await setSubscriptionConfigUrl(url);
   } catch (e) {
-    await writeFile(MIHOMO_CONFIG_PATH, before, "utf8").catch(() => {});
+    if (previousConfig !== undefined) {
+      await writeFileAtomically(MIHOMO_CONFIG_PATH, previousConfig).catch(() => {});
+    } else {
+      await rm(MIHOMO_CONFIG_PATH, { force: true }).catch(() => {});
+    }
     await api(
       "/configs?force=true",
       { method: "PUT", body: JSON.stringify({ path: MIHOMO_CONFIG_PATH }) },
